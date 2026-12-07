@@ -7,14 +7,60 @@ engine (classifications, allocations, ratings), never final results.
 
 from __future__ import annotations
 
+import json
 from datetime import date
+from typing import Any, get_args, get_origin
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from talent_estimation.domain.models import Classification, FindingKind, Involvement, Level
 
 
-class RequestedRole(BaseModel):
+def _is_list_field(annotation: Any) -> bool:
+    if get_origin(annotation) is list:
+        return True
+    return any(get_origin(arg) is list for arg in get_args(annotation))
+
+
+def _unwrap_json_list(value: str, field_name: str) -> list[Any] | None:
+    text = value.strip()
+    if not text or text[0] not in "[{":
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get(field_name), list):
+        return parsed[field_name]
+    return None
+
+
+class _StructuredModel(BaseModel):
+    """Base for structured LLM outputs that tolerates stringified JSON lists."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unwrap_stringified_lists(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        updated: dict[str, Any] | None = None
+        for name, field in cls.model_fields.items():
+            if name not in data:
+                continue
+            value = data[name]
+            if not isinstance(value, str) or not _is_list_field(field.annotation):
+                continue
+            unwrapped = _unwrap_json_list(value, name)
+            if unwrapped is not None:
+                if updated is None:
+                    updated = dict(data)
+                updated[name] = unwrapped
+        return updated if updated is not None else data
+
+
+class RequestedRole(_StructuredModel):
     """FTE requested for one role in the request document."""
 
     role: str = Field(description="Kode role dari katalog, misalnya DE.")
@@ -22,7 +68,7 @@ class RequestedRole(BaseModel):
     evidence: str = Field("", description="Kutipan singkat dari dokumen.")
 
 
-class RequestExtraction(BaseModel):
+class RequestExtraction(_StructuredModel):
     """Facts read from the request document."""
 
     project_name: str = ""
@@ -36,7 +82,7 @@ class RequestExtraction(BaseModel):
     notes: str = Field("", description="Konteks penting lain dari dokumen, maksimal 5 kalimat.")
 
 
-class CapabilityJudgement(BaseModel):
+class CapabilityJudgement(_StructuredModel):
     """A skill the role needs on the item."""
 
     pillar: str = Field(description="Nama pilar dari pilar skill role di katalog.")
@@ -44,7 +90,7 @@ class CapabilityJudgement(BaseModel):
     reason: str = Field("", description="Bagian pekerjaan yang membutuhkannya, maks 12 kata.")
 
 
-class RoleJudgement(BaseModel):
+class RoleJudgement(_StructuredModel):
     """Judgement of one role on one WBS item."""
 
     role: str = Field(description="Kode role dari katalog.")
@@ -62,20 +108,20 @@ class RoleJudgement(BaseModel):
     )
 
 
-class ItemJudgement(BaseModel):
+class ItemJudgement(_StructuredModel):
     """Roles needed by one WBS item. An empty list means no role in scope."""
 
     item_id: str
     roles: list[RoleJudgement] = Field(default_factory=list)
 
 
-class ClassificationBatch(BaseModel):
+class ClassificationBatch(_StructuredModel):
     """Judgements for a batch of WBS items."""
 
     items: list[ItemJudgement]
 
 
-class ActorJudgement(BaseModel):
+class ActorJudgement(_StructuredModel):
     """An external actor for the UCP actor weight."""
 
     name: str
@@ -84,7 +130,7 @@ class ActorJudgement(BaseModel):
     source: str = ""
 
 
-class RatingChange(BaseModel):
+class RatingChange(_StructuredModel):
     """A UCP factor rating that differs from the neutral value 3."""
 
     code: str = Field(description="Kode faktor, misalnya T11 atau E3.")
@@ -92,14 +138,14 @@ class RatingChange(BaseModel):
     evidence: str = Field(description="Bukti tertulis dari dokumen.")
 
 
-class FactorAssessment(BaseModel):
+class FactorAssessment(_StructuredModel):
     """Actors and factor ratings of one role."""
 
     actors: list[ActorJudgement]
     rating_changes: list[RatingChange] = Field(default_factory=list)
 
 
-class FindingDraft(BaseModel):
+class FindingDraft(_StructuredModel):
     """An observation proposed by the reviewer."""
 
     kind: FindingKind
@@ -109,7 +155,7 @@ class FindingDraft(BaseModel):
     severity: Level = "Sedang"
 
 
-class ReclassifyRequest(BaseModel):
+class ReclassifyRequest(_StructuredModel):
     """A row the reviewer sends back to the estimator."""
 
     item_id: str
@@ -117,7 +163,7 @@ class ReclassifyRequest(BaseModel):
     reason: str
 
 
-class AdditionalItem(BaseModel):
+class AdditionalItem(_StructuredModel):
     """Work found outside the WBS, for example in meeting notes."""
 
     name: str
@@ -133,7 +179,7 @@ class AdditionalItem(BaseModel):
     source: str = ""
 
 
-class QualityReview(BaseModel):
+class QualityReview(_StructuredModel):
     """Result of the reviewer's quality check."""
 
     findings: list[FindingDraft] = Field(default_factory=list)
@@ -141,7 +187,7 @@ class QualityReview(BaseModel):
     additional_items: list[AdditionalItem] = Field(default_factory=list)
 
 
-class TaskJudgement(BaseModel):
+class TaskJudgement(_StructuredModel):
     """One task inside a breakdown row and the AI assistance that fits it."""
 
     task: str
@@ -154,7 +200,7 @@ class TaskJudgement(BaseModel):
     reason: str = ""
 
 
-class RowTasks(BaseModel):
+class RowTasks(_StructuredModel):
     """Tasks of one breakdown row."""
 
     item_id: str
@@ -162,13 +208,13 @@ class RowTasks(BaseModel):
     tasks: list[TaskJudgement]
 
 
-class AiAssistBatch(BaseModel):
+class AiAssistBatch(_StructuredModel):
     """AI assistance judgements for a batch of rows."""
 
     rows: list[RowTasks]
 
 
-class MessageDraft(BaseModel):
+class MessageDraft(_StructuredModel):
     """Draft reply to the request."""
 
     text: str
